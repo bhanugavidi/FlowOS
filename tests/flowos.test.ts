@@ -13,6 +13,7 @@ import {
   deliverableReviewSchema,
   invoiceSchema,
   loginSchema,
+  messageSchema,
   signupSchema,
   taskAttachmentSchema,
   taskCommentSchema,
@@ -159,6 +160,20 @@ describe("Server validation schemas", () => {
         project_id: uuid,
         amount: -10,
         status: "pending",
+      }).success,
+      false
+    );
+    assert.equal(
+      messageSchema.safeParse({
+        project_id: uuid,
+        body: "Hello team!",
+      }).success,
+      true
+    );
+    assert.equal(
+      messageSchema.safeParse({
+        project_id: "not-a-uuid",
+        body: "Hello team!",
       }).success,
       false
     );

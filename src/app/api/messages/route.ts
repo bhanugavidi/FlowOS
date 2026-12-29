@@ -1,6 +1,66 @@
 import { NextResponse } from "next/server";
+import { z } from "zod";
 import { createClient } from "@/lib/supabase/server";
 import { messageSchema } from "@/lib/validations/schemas";
+
+const projectIdQuerySchema = z.string().uuid("Invalid project ID.");
+
+/**
+ * GET /api/messages?projectId=... — Returns messages for an authorized project.
+ * Used as a resilient sync fallback when Realtime WebSockets are unavailable.
+ */
+export async function GET(request: Request) {
+  try {
+    const supabase = await createClient();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+
+    if (!user) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const { searchParams } = new URL(request.url);
+    const parsedProjectId = projectIdQuerySchema.safeParse(
+      searchParams.get("projectId")
+    );
+    if (!parsedProjectId.success) {
+      return NextResponse.json(
+        { error: "A valid projectId query parameter is required." },
+        { status: 400 }
+      );
+    }
+
+    const projectId = parsedProjectId.data;
+
+    const { data: project, error: projectError } = await supabase
+      .from("projects")
+      .select("id")
+      .eq("id", projectId)
+      .single();
+
+    if (projectError || !project) {
+      return NextResponse.json({ error: "Project not found." }, { status: 404 });
+    }
+
+    const { data: messages, error } = await supabase
+      .from("messages")
+      .select("id, project_id, sender_id, body, file_url, file_name, created_at")
+      .eq("project_id", projectId)
+      .order("created_at", { ascending: true });
+
+    if (error) {
+      return NextResponse.json({ error: error.message }, { status: 403 });
+    }
+
+    return NextResponse.json({ messages: messages || [] });
+  } catch {
+    return NextResponse.json(
+      { error: "Failed to load messages." },
+      { status: 500 }
+    );
+  }
+}
 
 /**
  * POST /api/messages — Validates and inserts a chat message (with optional file attachment).

@@ -1,6 +1,13 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import {
   AlertCircle,
   FileText,
@@ -31,6 +38,17 @@ interface ProjectChatProps {
 }
 
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
+const FALLBACK_POLL_MS = 4000;
+
+function mergeMessages(prev: Message[], incoming: Message[]): Message[] {
+  if (incoming.length === 0) return prev;
+  const seen = new Set(prev.map((m) => m.id));
+  const additions = incoming.filter((m) => !seen.has(m.id));
+  if (additions.length === 0) return prev;
+  return [...prev, ...additions].sort((a, b) =>
+    a.created_at.localeCompare(b.created_at)
+  );
+}
 
 /**
  * Solid black Project Chat card matching flowos-design/project-detail.html & messages.html.
@@ -45,11 +63,20 @@ export function ProjectChat({
   summarizing = false,
   aiActionSlot,
 }: ProjectChatProps) {
+  const channelInstanceId = useId();
   const [messages, setMessages] = useState<Message[]>(initialMessages);
   const [prevProjectId, setPrevProjectId] = useState(projectId);
+  const [prevInitialRef, setPrevInitialRef] = useState(initialMessages);
+  const [realtimeConnected, setRealtimeConnected] = useState(false);
+
   if (prevProjectId !== projectId) {
     setPrevProjectId(projectId);
+    setPrevInitialRef(initialMessages);
     setMessages(initialMessages);
+    setRealtimeConnected(false);
+  } else if (prevInitialRef !== initialMessages) {
+    setPrevInitialRef(initialMessages);
+    setMessages((prev) => mergeMessages(prev, initialMessages));
   }
   const [body, setBody] = useState("");
   const [pendingFile, setPendingFile] = useState<File | null>(null);
@@ -67,9 +94,10 @@ export function ProjectChat({
 
   useEffect(() => {
     const supabase = createClient();
+    const channelName = `project-chat-${projectId}-${channelInstanceId}`;
 
     const channel = supabase
-      .channel(`project-chat-${projectId}`)
+      .channel(channelName)
       .on(
         "postgres_changes",
         {
@@ -80,17 +108,61 @@ export function ProjectChat({
         },
         (payload) => {
           const incoming = payload.new as Message;
-          setMessages((prev) =>
-            prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]
-          );
+          setMessages((prev) => mergeMessages(prev, [incoming]));
         }
       )
-      .subscribe();
+      .subscribe((status) => {
+        if (status === "SUBSCRIBED") {
+          setRealtimeConnected(true);
+        } else if (
+          status === "CHANNEL_ERROR" ||
+          status === "TIMED_OUT" ||
+          status === "CLOSED"
+        ) {
+          setRealtimeConnected(false);
+        }
+      });
 
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [projectId]);
+  }, [projectId, channelInstanceId]);
+
+  useEffect(() => {
+    if (realtimeConnected) return;
+
+    let cancelled = false;
+
+    async function syncMessages() {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+        return;
+      }
+      try {
+        const res = await fetch(
+          `/api/messages?projectId=${encodeURIComponent(projectId)}`,
+          { cache: "no-store" }
+        );
+        if (!res.ok || cancelled) return;
+        const payload = await res.json();
+        if (!cancelled && Array.isArray(payload.messages)) {
+          setMessages((prev) =>
+            mergeMessages(prev, payload.messages as Message[])
+          );
+        }
+      } catch {
+        // Ignore transient network errors; next poll will retry.
+      }
+    }
+
+    const timer = window.setInterval(syncMessages, FALLBACK_POLL_MS);
+    window.addEventListener("focus", syncMessages);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", syncMessages);
+    };
+  }, [projectId, realtimeConnected]);
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -199,9 +271,27 @@ export function ProjectChat({
     >
       {/* Header */}
       <div className="flex items-center justify-between gap-2">
-        <h2 className="font-serif text-[30px] font-normal leading-tight text-[#f4f1ea]">
-          Project chat
-        </h2>
+        <div className="flex items-center gap-2.5">
+          <h2 className="font-serif text-[30px] font-normal leading-tight text-[#f4f1ea]">
+            Project chat
+          </h2>
+          <span
+            className="inline-flex items-center gap-1.5 rounded-full border border-[#3a3833] px-2.5 py-0.5 text-[11px] text-[#cfcabf]"
+            title={
+              realtimeConnected
+                ? "Connected via Supabase Realtime"
+                : "Syncing via secure HTTP polling"
+            }
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                realtimeConnected ? "bg-emerald-400" : "bg-amber-400"
+              }`}
+              aria-hidden="true"
+            />
+            {realtimeConnected ? "Live" : "Sync"}
+          </span>
+        </div>
 
         {canSummarize && (
           <button
